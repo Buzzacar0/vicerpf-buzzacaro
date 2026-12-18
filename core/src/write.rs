@@ -218,6 +218,8 @@ fn plan(exe: &Exe, a: &Archive, changes: Vec<Change>) -> Result<(Vec<u8>, Vec<It
     let mut items = Vec::new();
     // how the archive stores each type: its first file form, else Resource when all are resources
     let mut typed: HashMap<Option<u8>, Form> = HashMap::new();
+    // every entry's values, for an added resource that takes its location's kind from one of them
+    let models: Vec<RawValues> = raws.clone();
     for ((e, raw), c) in a.entries.iter().zip(raws).zip(picked) {
         let align = (1u64 << e.offset.trailing_zeros().min(16)).max(16);
         let form = form_of(e, &raw);
@@ -238,9 +240,41 @@ fn plan(exe: &Exe, a: &Archive, changes: Vec<Change>) -> Result<(Vec<u8>, Vec<It
         let form = match typed.get(&c.ty) {
             _ if c.ty == Some(0) || !has(COL_CHUNKS) => Form::Plain,
             // a resource needs its own kind of location, with the sizes of its blocks: not written yet
-            Some(Form::Resource(_)) => {
-                let ty = c.ty.map_or("untyped".into(), |t| exe.ext(t).map_or(format!("type {t}"), |x| format!(".{x}")));
-                bail!("{}: entry {name:016x} cannot be added: every {ty} entry in it is a resource, and adding a resource is not supported (replace one instead)", a.label)
+            // a resource: its values are a copy of a model's, an entry of the same type whose resource
+            // location has the same flags; the model has the new contents' size, unless the change says
+            // where the virtual block ends (`Change::virt`), and then its physical block is set too
+            Some(Form::Resource(fmt)) => {
+                let fmt = *fmt;
+                let tyname = c.ty.map_or("untyped".into(), |t| exe.ext(t).map_or(format!("type {t}"), |x| format!(".{x}")));
+                let size = c.bytes.len() as u64;
+                let loc = |raw: &RawValues| raw.iter().find(|r| r.0 == COL_LOC_RSC).map(|r| (rd32(&r.1, 0), rd32(&r.1, 4)));
+                let total = |(w0, w1): (u32, u32)| (w0 & 0x7FFF_FFF0) as u64 + (w1 & 0xFFFF_FFF0) as u64;
+                let same: Vec<&RawValues> = a.entries.iter().zip(&models).filter(|(e, raw)| e.ty == c.ty && loc(raw).is_some()).map(|x| x.1).collect();
+                let model = match c.virt {
+                    Some(_) => same.iter().find(|raw| loc(raw).is_some_and(|l| l.1 & 0xFFFF_FFF0 != 0)).or(same.first()),
+                    None => same.iter().find(|raw| loc(raw).is_some_and(|l| total(l) == size)),
+                };
+                let Some(model) = model else {
+                    bail!("{}: entry {name:016x} cannot be added: no {tyname} resource in it has {size} bytes, and where the new one's virtual block ends is not given (a file <entry>.virtual beside it, with the virtual size)", a.label)
+                };
+                let mut raw: RawValues = (*model).clone();
+                // a 32-bit name only where the model has one (the game's resources of most archives have none)
+                let model_h32 = raw.iter().any(|r| r.0 == COL_HASH32);
+                raw.retain(|r| !matches!(r.0, COL_NAME | COL_HASH32));
+                raw.push((COL_NAME, c.name.to_le_bytes().to_vec()));
+                if let (true, Some(h32)) = (model_h32, c.hash32) {
+                    raw.push((COL_HASH32, h32.to_le_bytes().to_vec()));
+                }
+                if let Some(v) = c.virt {
+                    ensure!(v <= size && (size - v) % 16 == 0, "{}: entry {name:016x}: a virtual size of {v} in {size} bytes", a.label);
+                    let r = raw.iter_mut().find(|r| r.0 == COL_LOC_RSC).unwrap();
+                    let w1 = rd32(&r.1, 4);
+                    r.1[4..8].copy_from_slice(&((w1 & 0xF) | (size - v) as u32).to_le_bytes());
+                    let w0 = rd32(&r.1, 0);
+                    r.1[..4].copy_from_slice(&((w0 & 0x8000_000F) | v as u32).to_le_bytes());
+                }
+                items.push(new_item(raw, c, Form::Resource(fmt), &has, 0x1000).with_context(|| format!("{}: entry {name:016x}", a.label))?);
+                continue;
             }
             // never a deflate stream: the archive's own chunk table format instead
             Some(Form::Deflate) | None => chunked,

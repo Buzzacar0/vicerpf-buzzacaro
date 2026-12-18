@@ -261,9 +261,19 @@ fn rebuild(ctx: &Ctx, a: &Archive, files: Vec<(Vec<String>, PathBuf)>, out: Opti
                     converted.entry(i).or_default().push((format!(".{ext}"), file));
                     continue;
                 }
+                // `<entry>.virtual`: the virtual size of a resource added beside it, not an entry
+                if path.to_ascii_lowercase().ends_with(".virtual") {
+                    continue;
+                }
                 r.warnings.push(format!("{path}: no such entry, so it is added; the game reads it only where something names it"));
                 let (name, ty, hash32) = write::naming(&ctx.exe, &parts.join("/"));
-                changes.push((path, write::Change { virt: None, name, hash32, ty, bytes: read(&file)?, raw: ty == Some(0) || r.stored }));
+                let mut side = file.clone().into_os_string();
+                side.push(".virtual");
+                let virt = match std::fs::read_to_string(&side) {
+                    Ok(t) => Some(t.trim().parse::<u64>().with_context(|| format!("{}: not a number", std::path::Path::new(&side).display()))?),
+                    Err(_) => None,
+                };
+                changes.push((path, write::Change { virt, name, hash32, ty, bytes: read(&file)?, raw: ty == Some(0) || r.stored }));
             }
         }
     }
